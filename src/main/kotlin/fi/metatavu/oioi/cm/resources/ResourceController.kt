@@ -29,11 +29,6 @@ import javax.inject.Inject
 class ResourceController {
 
     companion object {
-        /**
-         * Maximum number of ids in a single IN query when loading resource trees
-         */
-        private const val TREE_QUERY_CHUNK_SIZE = 500
-
         private val protectedResourceScopes = Arrays.stream(ResourceScope.values())
             .map { obj: ResourceScope -> obj.scope }
             .map { name: String? -> ScopeRepresentation(name) }
@@ -61,6 +56,14 @@ class ResourceController {
     @Inject
     @ConfigProperty(name = "oioi.resources.create-authz-resources", defaultValue = "false")
     var createAuthzResources: Boolean = false
+
+    /**
+     * Maximum number of ids in a single IN query when loading resource trees.
+     * Tests set this very low so that every tree operation crosses chunk boundaries.
+     */
+    @Inject
+    @ConfigProperty(name = "oioi.resources.tree-query-chunk-size", defaultValue = "500")
+    var treeQueryChunkSize: Int = 500
 
     /**
      * Create resource
@@ -400,7 +403,7 @@ class ResourceController {
         while (level.isNotEmpty()) {
             // Chunks split by parent, so each parent's children come from a single ordered query
             val children = level
-                .chunked(TREE_QUERY_CHUNK_SIZE)
+                .chunked(treeQueryChunkSize)
                 .flatMap(resourceDAO::listByParents)
                 .filter { visitedIds.add(it.id) }
 
@@ -412,7 +415,7 @@ class ResourceController {
             level = children
         }
 
-        val resourceChunks = resources.chunked(TREE_QUERY_CHUNK_SIZE)
+        val resourceChunks = resources.chunked(treeQueryChunkSize)
 
         val propertiesByResourceId = resourceChunks
             .flatMap(resourcePropertyDAO::listByResources)
