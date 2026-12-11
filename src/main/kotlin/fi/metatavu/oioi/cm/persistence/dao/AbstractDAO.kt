@@ -119,6 +119,23 @@ abstract class AbstractDAO<T> {
     }
 
     /**
+     * Deletes entities in given order and flushes once at the end.
+     *
+     * Use this instead of calling delete in a loop: flushing after every removal makes
+     * Hibernate dirty check the whole persistence context for each entity.
+     *
+     * @param entities entities
+     */
+    fun deleteAll(entities: Collection<T>) {
+        if (entities.isEmpty()) {
+            return
+        }
+
+        entities.forEach(entityManager::remove)
+        flush()
+    }
+
+    /**
      * Returns whether entity with given id exists
      *
      * @param id entity id
