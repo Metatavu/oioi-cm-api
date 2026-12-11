@@ -103,4 +103,23 @@ class ResourcePropertyDAO : AbstractDAO<ResourceProperty>() {
         criteria.where(criteriaBuilder.equal(root.get(ResourceProperty_.resource), resource))
         return entityManager.createQuery(criteria).resultList
     }
+
+    /**
+     * Lists resource properties of all given resources with a single query
+     *
+     * @param resources resources
+     * @return List of resource properties
+     */
+    fun listByResources(resources: Collection<Resource>): List<ResourceProperty> {
+        if (resources.isEmpty()) {
+            return emptyList()
+        }
+
+        val entityManager = entityManager
+        val criteria = entityManager.criteriaBuilder.createQuery(ResourceProperty::class.java)
+        val root = criteria.from(ResourceProperty::class.java)
+        criteria.select(root)
+        criteria.where(root.get(ResourceProperty_.resource).`in`(resources))
+        return entityManager.createQuery(criteria).resultList
+    }
 }

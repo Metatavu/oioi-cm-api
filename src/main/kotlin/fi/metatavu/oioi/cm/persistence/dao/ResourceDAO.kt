@@ -84,6 +84,30 @@ class ResourceDAO : AbstractDAO<Resource>() {
     }
 
     /**
+     * Lists children of all given parents with a single query.
+     *
+     * Results are ordered by order number, so children of each parent keep the same order
+     * as in listByParent
+     *
+     * @param parents parents
+     * @return List of resources
+     */
+    fun listByParents(parents: Collection<Resource>): List<Resource> {
+        if (parents.isEmpty()) {
+            return emptyList()
+        }
+
+        val entityManager = entityManager
+        val criteriaBuilder = entityManager.criteriaBuilder
+        val criteria = criteriaBuilder.createQuery(Resource::class.java)
+        val root = criteria.from(Resource::class.java)
+        criteria.select(root)
+        criteria.where(root.get(Resource_.parent).`in`(parents))
+        criteria.orderBy(criteriaBuilder.asc(root.get(Resource_.orderNumber)))
+        return entityManager.createQuery(criteria).resultList
+    }
+
+    /**
      * Find resource by parent and slug
      *
      * @param parent parent
