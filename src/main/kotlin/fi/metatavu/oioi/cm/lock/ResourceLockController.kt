@@ -144,38 +144,18 @@ class ResourceLockController {
      * @return true if none of the child elements are not locked for other users, otherwise false
      */
     fun isUserAllowedToDeleteResource(resource: Resource, loggedUserId: UUID, application: Application): Boolean {
-        val lockedResourcesForOtherUsers = list(application = application, resource = null)
+        val lockedResourceIdsForOtherUsers = list(application = application, resource = null)
             .filter { it.userId != loggedUserId }
-            .map { lock -> lock.resource!! }
+            .mapNotNull { lock -> lock.resource?.id }
+            .toSet()
 
-        if (lockedResourcesForOtherUsers.isEmpty()) {
+        if (lockedResourceIdsForOtherUsers.isEmpty()) {
             return true
         }
 
-        val childResources = resourceController.listResourcesByParent(parent = resource, resourceType = null)
-        return checkChildResourceLocks(childResources = childResources, lockedResources = lockedResourcesForOtherUsers)
-    }
-
-    /**
-     * Recursive function that checks child resource locks
-     *
-     * @param childResources list of child resources
-     * @param lockedResources all locked resources for given application
-     * @return true if none of the child elements are not locked for other users, otherwise false
-     */
-    private fun checkChildResourceLocks(childResources: List<Resource>, lockedResources: List<Resource>): Boolean {
-        for (resource in childResources) {
-            if (lockedResources.contains(resource)) {
-                return false
-            }
-
-            val list = resourceController.listResourcesByParent(parent = resource, resourceType = null)
-            if (list.isNotEmpty()) {
-                return checkChildResourceLocks(childResources = list, lockedResources = lockedResources)
-            }
-        }
-
-        return true
+        return resourceController.loadResourceTree(root = resource).resources
+            .filter { it.id != resource.id }
+            .none { lockedResourceIdsForOtherUsers.contains(it.id) }
     }
 
     /**

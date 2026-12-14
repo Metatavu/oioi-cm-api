@@ -58,6 +58,14 @@ class ResourceController {
     var createAuthzResources: Boolean = false
 
     /**
+     * Maximum number of ids in a single IN query when loading resource trees.
+     * Tests set this very low so that every tree operation crosses chunk boundaries.
+     */
+    @Inject
+    @ConfigProperty(name = "oioi.resources.tree-query-chunk-size", defaultValue = "500")
+    var treeQueryChunkSize: Int = 500
+
+    /**
      * Create resource
      *
      * @param authzClient authzClient
@@ -252,9 +260,6 @@ class ResourceController {
             throw CopyException("Cannot copy from source parent with ${source.parent?.type} to target parent with type ${targetParent.type}")
         }
 
-        val id = UUID.randomUUID()
-        val targetDevice = targetApplication.device
-        val targetCustomer = targetDevice?.customer
         val sameParent = source.parent?.id == targetParent.id
 
         val slug = if (sameParent) getUniqueSlug(
@@ -266,6 +271,54 @@ class ResourceController {
             desiredName = source.name ?: "",
             parent = targetParent
         ) else source.name
+
+        // Load the whole source tree up front. Querying between the inserts below would make Hibernate
+        // auto-flush and dirty check the growing persistence context for every copied resource.
+        val sourceTree = loadResourceTree(root = source)
+
+        return copyTreeResource(
+            authzClient = authzClient,
+            targetApplication = targetApplication,
+            sourceTree = sourceTree,
+            source = source,
+            targetParent = targetParent,
+            name = name,
+            slug = slug,
+            creatorId = creatorId,
+            createAuthzResource = createAuthzResource
+        )
+    }
+
+    /**
+     * Copies a resource of a loaded resource tree and, recursively, its descendants.
+     *
+     * Does not query the database, only inserts.
+     *
+     * @param authzClient authz client
+     * @param targetApplication target application
+     * @param sourceTree loaded tree the source resource belongs to
+     * @param source source resource
+     * @param targetParent new parent
+     * @param name name for the copy
+     * @param slug slug for the copy
+     * @param creatorId creator id
+     * @param createAuthzResource whether to create a Keycloak protected resource for the copy
+     * @return copied resource
+     */
+    private fun copyTreeResource(
+        authzClient: AuthzClient,
+        targetApplication: Application,
+        sourceTree: ResourceTree,
+        source: Resource,
+        targetParent: Resource,
+        name: String?,
+        slug: String?,
+        creatorId: UUID,
+        createAuthzResource: Boolean
+    ): Resource {
+        val id = UUID.randomUUID()
+        val targetDevice = targetApplication.device
+        val targetCustomer = targetDevice?.customer
 
         val keycloakResourceId = if (createAuthzResource) {
             createProtectedResource(
@@ -293,7 +346,7 @@ class ResourceController {
             lastModifierId = creatorId
         )
 
-        listProperties(source).forEach {
+        sourceTree.getProperties(source).forEach {
             resourcePropertyDAO.create(
                 id = UUID.randomUUID(),
                 key = it.key,
@@ -304,7 +357,7 @@ class ResourceController {
             )
         }
 
-        listStyles(source).forEach {
+        sourceTree.getStyles(source).forEach {
             resourceStyleDAO.create(
                 id = UUID.randomUUID(),
                 key = it.key,
@@ -315,16 +368,70 @@ class ResourceController {
             )
         }
 
-        copyChildResources(
-            authzClient = authzClient,
-            targetApplication = targetApplication,
-            source = source,
-            targetParent = result,
-            creatorId = creatorId,
-            createAuthzResource = createAuthzResources
-        )
+        sourceTree.getChildren(source).forEach { sourceChild ->
+            copyTreeResource(
+                authzClient = authzClient,
+                targetApplication = targetApplication,
+                sourceTree = sourceTree,
+                source = sourceChild,
+                targetParent = result,
+                name = sourceChild.name,
+                slug = sourceChild.slug,
+                creatorId = creatorId,
+                createAuthzResource = createAuthzResources
+            )
+        }
 
         return result
+    }
+
+    /**
+     * Loads given resource and all of its descendants with their properties and styles.
+     *
+     * Uses one query per tree level plus chunked queries for properties and styles, instead of
+     * three queries per resource.
+     *
+     * @param root root resource
+     * @return loaded resource tree
+     */
+    fun loadResourceTree(root: Resource): ResourceTree {
+        val resources = mutableListOf(root)
+        val visitedIds = mutableSetOf(root.id)
+        val childrenByParentId = mutableMapOf<UUID, List<Resource>>()
+        var level = listOf(root)
+
+        while (level.isNotEmpty()) {
+            // Chunks split by parent, so each parent's children come from a single ordered query
+            val children = level
+                .chunked(treeQueryChunkSize)
+                .flatMap(resourceDAO::listByParents)
+                .filter { visitedIds.add(it.id) }
+
+            children
+                .groupBy { it.parent!!.id!! }
+                .forEach { (parentId, parentChildren) -> childrenByParentId[parentId] = parentChildren }
+
+            resources.addAll(children)
+            level = children
+        }
+
+        val resourceChunks = resources.chunked(treeQueryChunkSize)
+
+        val propertiesByResourceId = resourceChunks
+            .flatMap(resourcePropertyDAO::listByResources)
+            .groupBy { it.resource!!.id!! }
+
+        val stylesByResourceId = resourceChunks
+            .flatMap(resourceStyleDAO::listByResources)
+            .groupBy { it.resource!!.id!! }
+
+        return ResourceTree(
+            root = root,
+            resources = resources,
+            childrenByParentId = childrenByParentId,
+            propertiesByResourceId = propertiesByResourceId,
+            stylesByResourceId = stylesByResourceId
+        )
     }
 
     fun shouldCreateAuthzResources(): Boolean {
@@ -423,26 +530,29 @@ class ResourceController {
      * @param resource resource to be deleted
      */
     fun delete(authzClient: AuthzClient, application: Application, resource: Resource) {
-        val resourceLocks = resourceLockController.list(application = application, resource = resource)
-        resourceLocks.map(resourceLockController::deleteResourceLock)
+        val tree = loadResourceTree(root = resource)
+        val treeResourceIds = tree.resources.map { it.id }.toSet()
 
-        val resources = listResourcesByParent(parent = resource, resourceType = null)
-        resources.map { delete(authzClient, application, it) }
+        resourceLockController.list(application = application, resource = null)
+            .filter { treeResourceIds.contains(it.resource?.id) }
+            .forEach(resourceLockController::deleteResourceLock)
 
-        listProperties(resource).forEach(this::deleteProperty)
-        listStyles(resource).forEach(this::deleteStyle)
-
-        resource.keycloakResorceId?.let { keycloakResourceId ->
-            try {
-                authzClient.protection().resource().delete(keycloakResourceId.toString())
-            } catch (e: Exception) {
-                if (logger.isErrorEnabled) {
-                    logger.error(String.format("Failed to remove Keycloak resource %s ", resource.keycloakResorceId), e)
+        tree.resources.forEach { treeResource ->
+            treeResource.keycloakResorceId?.let { keycloakResourceId ->
+                try {
+                    authzClient.protection().resource().delete(keycloakResourceId.toString())
+                } catch (e: Exception) {
+                    if (logger.isErrorEnabled) {
+                        logger.error(String.format("Failed to remove Keycloak resource %s ", keycloakResourceId), e)
+                    }
                 }
             }
         }
 
-        resourceDAO.delete(resource)
+        // Properties and styles first, then resources children before parents, so foreign keys hold
+        resourcePropertyDAO.deleteAll(tree.resources.flatMap(tree::getProperties))
+        resourceStyleDAO.deleteAll(tree.resources.flatMap(tree::getStyles))
+        resourceDAO.deleteAll(tree.resources.asReversed())
     }
 
     /**
@@ -655,37 +765,6 @@ class ResourceController {
      */
     private fun deleteProperty(resourceProperty: ResourceProperty) {
         resourcePropertyDAO.delete(resourceProperty)
-    }
-
-    /**
-     * Copies resource child resources recursively
-     *
-     * @param authzClient authzClient
-     * @param source source
-     * @param targetApplication target application
-     * @param targetParent new parent
-     * @param creatorId creator id
-     * @return copied resource
-     **/
-    private fun copyChildResources(
-        authzClient: AuthzClient,
-        source: Resource,
-        targetApplication: Application,
-        targetParent: Resource,
-        creatorId: UUID,
-        createAuthzResource: Boolean
-    ) {
-        val sourceChildResources = resourceDAO.listByParent(parent = source, resourceType = null)
-        sourceChildResources.forEach { sourceChildResource ->
-            copyResource(
-                authzClient = authzClient,
-                targetApplication = targetApplication,
-                source = sourceChildResource,
-                targetParent = targetParent,
-                creatorId = creatorId,
-                createAuthzResource = createAuthzResource
-            )
-        }
     }
 
     /**

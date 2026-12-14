@@ -97,4 +97,23 @@ class ResourceStyleDAO : AbstractDAO<ResourceStyle>() {
         criteria.where(criteriaBuilder.equal(root.get(ResourceStyle_.resource), resource))
         return entityManager.createQuery(criteria).resultList
     }
+
+    /**
+     * Lists resource styles of all given resources with a single query
+     *
+     * @param resources resources
+     * @return List of resource styles
+     */
+    fun listByResources(resources: Collection<Resource>): List<ResourceStyle> {
+        if (resources.isEmpty()) {
+            return emptyList()
+        }
+
+        val entityManager = entityManager
+        val criteria = entityManager.criteriaBuilder.createQuery(ResourceStyle::class.java)
+        val root = criteria.from(ResourceStyle::class.java)
+        criteria.select(root)
+        criteria.where(root.get(ResourceStyle_.resource).`in`(resources))
+        return entityManager.createQuery(criteria).resultList
+    }
 }

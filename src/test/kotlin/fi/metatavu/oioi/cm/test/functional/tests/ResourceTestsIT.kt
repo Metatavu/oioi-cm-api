@@ -259,6 +259,156 @@ class ResourceTestsIT : AbstractFunctionalTest() {
     }
 
     @Test
+    fun testLargeContentVersionCopyExportAndDelete() {
+        TestBuilder().use { builder ->
+            val customer = builder.admin.customers.create()
+            val device = builder.admin.devices.create(customer)
+            val application = builder.admin.applications.create(customer, device)
+            val pageCount = 15
+
+            val version1 = createResourceFromItem(
+                builder = builder,
+                item = createLargeContentVersionItem(slug = "large", pageCount = pageCount),
+                customer = customer,
+                device = device,
+                application = application,
+                parentId = application.rootResourceId!!,
+                orderNumber = 1
+            )
+
+            val version2 = builder.admin.resources.copyResource(
+                customerId = customer.id!!,
+                deviceId = device.id!!,
+                applicationId = application.id!!,
+                copyResourceId = version1.id!!,
+                copyResourceParentId = application.rootResourceId
+            )
+
+            assertEquals("large2", version2.slug)
+
+            assertCopiedTree(
+                builder = builder,
+                customer = customer,
+                device = device,
+                application = application,
+                source = version1,
+                target = version2
+            )
+
+            val sourceJson = builder.admin.wallApplication.getApplicationJsonForContentVersion(applicationId = application.id, slug = version1.slug)
+            val copyJson = builder.admin.wallApplication.getApplicationJsonForContentVersion(applicationId = application.id, slug = version2.slug)
+
+            assertEquals("large", sourceJson.root.slug)
+            assertEquals("large2", copyJson.root.slug)
+            assertWallResourceTreesEqual(expected = sourceJson.root, actual = copyJson.root, compareSlug = false)
+
+            val sourceMenu = sourceJson.root.children[0].children[1].children[0]
+            assertEquals("menu", sourceMenu.slug)
+            assertEquals((1..pageCount).map { "page-$it" }, sourceMenu.children.map { it.slug })
+            assertEquals(listOf("text", "image", "video"), sourceMenu.children[0].children.map { it.slug })
+            assertEquals("Page 1", sourceMenu.children[0].properties["title"])
+            assertEquals("15px", sourceMenu.children[14].children[1].styles["width"])
+
+            val copiedVideo = findResourceBySlugs(
+                builder = builder,
+                parentResource = version2,
+                customerId = customer.id,
+                deviceId = device.id,
+                applicationId = application.id,
+                slugs = listOf("languages", "en", "menu", "page-$pageCount", "video")
+            )
+
+            assertNotNull(copiedVideo)
+
+            builder.admin.resources.delete(customer, device, application, version2)
+            builder.admin.resources.assertFindFailStatus(404, customer, device, application, version2.id!!)
+            builder.admin.resources.assertFindFailStatus(404, customer, device, application, copiedVideo!!.id!!)
+
+            val sourceJsonAfterDelete = builder.admin.wallApplication.getApplicationJsonForContentVersion(applicationId = application.id, slug = version1.slug)
+            assertWallResourceTreesEqual(expected = sourceJson.root, actual = sourceJsonAfterDelete.root, compareSlug = true)
+        }
+    }
+
+    @Test
+    fun testDeleteResourceLockedInLaterBranch() {
+        TestBuilder().use { builder ->
+            val customer = builder.admin.customers.create(name = "customer-1")
+            val device = builder.admin.devices.create(customer)
+            val application = builder.admin.applications.create(customer, device)
+
+            // The lock is in the second branch under "fi". Lock checks used to stop after descending into
+            // the first branch that had children, so locks in later branches were missed.
+            val rootItem = ResourceItem(slug = "1", type = ResourceType.cONTENTVERSION, children = arrayOf(
+                ResourceItem(slug = "l", type = ResourceType.lANGUAGEMENU, children = arrayOf(
+                    ResourceItem(slug = "fi", type = ResourceType.lANGUAGE, children = arrayOf(
+                        ResourceItem(slug = "intro", type = ResourceType.iNTRO, children = arrayOf(
+                            ResourceItem(slug = "s", type = ResourceType.sLIDESHOW, children = arrayOf(
+                                ResourceItem(slug = "page-1", type = ResourceType.pAGE)
+                            ))
+                        )),
+                        ResourceItem(slug = "menu", type = ResourceType.mENU, children = arrayOf(
+                            ResourceItem(slug = "menu-page-1", type = ResourceType.pAGE, children = arrayOf(
+                                ResourceItem(slug = "text", type = ResourceType.tEXT, data = "Hello")
+                            ))
+                        ))
+                    ))
+                ))
+            ))
+
+            val version1 = createResourceFromItem(
+                builder = builder,
+                item = rootItem,
+                customer = customer,
+                device = device,
+                application = application,
+                parentId = application.rootResourceId!!,
+                orderNumber = 0
+            )
+
+            val lockedText = findResourceBySlugs(
+                builder = builder,
+                parentResource = version1,
+                customerId = customer.id!!,
+                deviceId = device.id!!,
+                applicationId = application.id!!,
+                slugs = listOf("l", "fi", "menu", "menu-page-1", "text")
+            )!!
+
+            val fi = findResourceBySlugs(
+                builder = builder,
+                parentResource = version1,
+                customerId = customer.id,
+                deviceId = device.id,
+                applicationId = application.id,
+                slugs = listOf("l", "fi")
+            )!!
+
+            builder.admin.resources.updateResourceLock(
+                customer = customer,
+                device = device,
+                application = application,
+                resource = lockedText
+            )
+
+            builder.customer1Admin.resources.assertDeleteFailStatus(
+                expectedStatus = 409,
+                customer = customer,
+                device = device,
+                application = application,
+                resource = fi
+            )
+
+            builder.customer1Admin.resources.assertDeleteFailStatus(
+                expectedStatus = 409,
+                customer = customer,
+                device = device,
+                application = application,
+                resource = version1
+            )
+        }
+    }
+
+    @Test
     fun testUpdateLockedResource() {
         TestBuilder().use { builder ->
             val customer = builder.admin.customers.create(name = "customer-1")
@@ -763,6 +913,55 @@ class ResourceTestsIT : AbstractFunctionalTest() {
                 source = sourceChild,
                 target = targetChild
             )
+        }
+    }
+
+    /**
+     * Creates a content version item with two languages, each with a menu of given number of pages
+     *
+     * @param slug content version slug
+     * @param pageCount number of pages per language
+     * @return content version item
+     */
+    private fun createLargeContentVersionItem(slug: String, pageCount: Int): ResourceItem {
+        val languages = listOf("fi", "en").map { language ->
+            ResourceItem(slug = language, type = ResourceType.lANGUAGE, properties = arrayOf(getKeyValue("description", "$language language page")), children = arrayOf(
+                ResourceItem(slug = "menu", type = ResourceType.mENU, styles = arrayOf(getKeyValue("background", "#fff")), children = (1..pageCount).map { page ->
+                    ResourceItem(slug = "page-$page", type = ResourceType.pAGE, properties = arrayOf(getKeyValue("title", "Page $page")), children = arrayOf(
+                        ResourceItem(slug = "text", type = ResourceType.tEXT, data = "Text of page $page in $language"),
+                        ResourceItem(slug = "image", type = ResourceType.iMAGE, data = "https://cdn.example.com/$language/$page.jpg", styles = arrayOf(getKeyValue("width", "${page}px"))),
+                        ResourceItem(slug = "video", type = ResourceType.vIDEO, data = "https://cdn.example.com/$language/$page.mp4")
+                    ))
+                }.toTypedArray())
+            ))
+        }
+
+        return ResourceItem(slug = slug, type = ResourceType.cONTENTVERSION, children = arrayOf(
+            ResourceItem(slug = "languages", type = ResourceType.lANGUAGEMENU, children = languages.toTypedArray())
+        ))
+    }
+
+    /**
+     * Asserts that two wall resource trees have the same content, ignoring modification times
+     *
+     * @param expected expected wall resource
+     * @param actual actual wall resource
+     * @param compareSlug whether to compare the slug of the given resources (children slugs are always compared)
+     */
+    private fun assertWallResourceTreesEqual(expected: WallResource, actual: WallResource, compareSlug: Boolean) {
+        if (compareSlug) {
+            assertEquals(expected.slug, actual.slug)
+        }
+
+        assertEquals(expected.type, actual.type)
+        assertEquals(expected.name, actual.name)
+        assertEquals(expected.data, actual.data)
+        assertEquals(expected.properties, actual.properties)
+        assertEquals(expected.styles, actual.styles)
+        assertEquals(expected.children.map { it.slug }, actual.children.map { it.slug })
+
+        expected.children.forEachIndexed { index, expectedChild ->
+            assertWallResourceTreesEqual(expected = expectedChild, actual = actual.children[index], compareSlug = true)
         }
     }
 
